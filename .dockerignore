@@ -1,8 +1,5 @@
-.git
-.gitlab-ci.yml
-LICENSE
-CODEOWNERS
-*.md
-/gltgr
-*.test
-*.out
+*
+!go.mod
+!go.sum
+!*.go
+*_test.go

@@ -14,19 +14,15 @@ ARG MIRROR_GO_URL=""
 
 COPY --from=tools /usr/local/bin/pkg-base-setup /usr/local/bin/
 
-RUN pkg-base-setup && \
-    apk add --no-cache git
+RUN PKG_BASE_PACKAGES="ca-certificates tzdata git" pkg-base-setup
 
 COPY go.mod go.sum ./
-
-RUN if [ -n "$MIRROR_GO_URL" ]; then go env -w GOPROXY="${MIRROR_GO_URL%/}|https://proxy.golang.org,direct"; fi
 
 RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -a -o gltgr . && \
-    chmod +x gltgr
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o gltgr .
 
 FROM docker.io/library/alpine:3
 
