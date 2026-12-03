@@ -25,8 +25,6 @@ const (
 	defaultHTTPTimeout    = 30 * time.Second
 	maxWebhookBodyBytes   = 8 << 20
 	webhookReplayWindow   = 5 * time.Minute
-	pushProcessTimeout    = 90 * time.Second
-	enrichTimeout         = pushProcessTimeout - defaultHTTPTimeout
 	shutdownTimeout       = 15 * time.Second
 	httpReadHeaderTimeout = 10 * time.Second
 	httpReadTimeout       = 30 * time.Second
@@ -83,6 +81,14 @@ func newServer(cfg Config, logger zerolog.Logger) *Server {
 		log:      logger,
 		sem:      make(chan struct{}, maxConcurrentPushes),
 	}
+}
+
+func (s *Server) enrichTimeout() time.Duration {
+	return defaultHTTPTimeout + s.cfg.OpenRouterTimeout
+}
+
+func (s *Server) pushTimeout() time.Duration {
+	return s.enrichTimeout() + defaultHTTPTimeout
 }
 
 func (s *Server) routes() http.Handler {
@@ -145,7 +151,7 @@ func (s *Server) runPush(ev *PushEvent) {
 				Msg("recovered panic while processing push")
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), pushProcessTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), s.pushTimeout())
 	defer cancel()
 	if err := s.processPush(ctx, ev); err != nil {
 		s.log.Error().
@@ -221,7 +227,7 @@ func (s *Server) processPush(ctx context.Context, ev *PushEvent) error {
 			repoLink(ev.Project), escapeLine(refName), refKind)
 		return s.sendTelegram(ctx, text)
 	}
-	enrichCtx, cancel := context.WithTimeout(ctx, enrichTimeout)
+	enrichCtx, cancel := context.WithTimeout(ctx, s.enrichTimeout())
 	defer cancel()
 	diffs, stats := s.collectDiffs(enrichCtx, ev, refName, logger)
 	summary := s.maybeSummarise(enrichCtx, ev, refKind, refName, stats, diffs, receivedAt)
@@ -289,7 +295,7 @@ func main() {
 	if err := httpSrv.Shutdown(shutCtx); err != nil {
 		logger.Error().Err(err).Msg("graceful shutdown failed")
 	}
-	drainCtx, stopDrain := context.WithTimeout(context.Background(), pushProcessTimeout)
+	drainCtx, stopDrain := context.WithTimeout(context.Background(), srv.pushTimeout())
 	defer stopDrain()
 	for range cap(srv.sem) {
 		select {
