@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -143,14 +144,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) runPush(ev *PushEvent) {
 	defer func() { <-s.sem }()
-	defer func() {
-		if rec := recover(); rec != nil {
-			s.log.Error().
-				Interface("panic", rec).
-				Str("project", ev.Project.PathWithNamespace).
-				Msg("recovered panic while processing push")
-		}
-	}()
+	defer s.recoverPush(ev)
 	ctx, cancel := context.WithTimeout(context.Background(), s.pushTimeout())
 	defer cancel()
 	if err := s.processPush(ctx, ev); err != nil {
@@ -158,6 +152,15 @@ func (s *Server) runPush(ev *PushEvent) {
 			Err(err).
 			Str("project", ev.Project.PathWithNamespace).
 			Msg("process push failed")
+	}
+}
+
+func (s *Server) recoverPush(ev *PushEvent) {
+	if rec := recover(); rec != nil {
+		s.log.Error().
+			Interface("panic", rec).
+			Str("project", ev.Project.PathWithNamespace).
+			Msg("recovered panic while processing push")
 	}
 }
 
@@ -227,16 +230,63 @@ func (s *Server) processPush(ctx context.Context, ev *PushEvent) error {
 			repoLink(ev.Project), escapeLine(refName), refKind)
 		return s.sendTelegram(ctx, text)
 	}
-	enrichCtx, cancel := context.WithTimeout(ctx, s.enrichTimeout())
-	defer cancel()
-	diffs, stats := s.collectDiffs(enrichCtx, ev, refName, logger)
-	summary := s.maybeSummarise(enrichCtx, ev, refKind, refName, stats, diffs, receivedAt)
+	stats, summary := s.enrichPush(ctx, ev, refKind, refName, logger, receivedAt)
 	text := formatMessage(ev, refKind, refName, stats, summary)
 	if err := s.sendTelegram(ctx, text); err != nil {
 		return fmt.Errorf("telegram: %w", err)
 	}
 	logger.Info().Msg("notification sent")
 	return nil
+}
+
+func (s *Server) enrichPush(
+	ctx context.Context,
+	ev *PushEvent,
+	refKind, refName string,
+	logger zerolog.Logger,
+	receivedAt time.Time,
+) (diffStats, string) {
+	from := compareFrom(ev, refName)
+	if from == "" && len(ev.Commits) == 0 {
+		return diffStats{}, ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.enrichTimeout())
+	defer cancel()
+	var recent []repoCommit
+	var recentErr error
+	var wg sync.WaitGroup
+	if s.cfg.OpenRouterEnabled {
+		wg.Go(func() {
+			defer s.recoverPush(ev)
+			recent, recentErr = s.fetchRecentCommits(ctx, ev.ProjectID, ev.After)
+		})
+	}
+	diffs, err := s.fetchDiffs(ctx, ev, from)
+	if diffs.stats.files == 0 {
+		cancel()
+	}
+	wg.Wait()
+	if err != nil {
+		logger.Warn().Err(err).Msg("fetch diff failed; proceeding without diff")
+		return diffStats{unavailable: true}, ""
+	}
+	if !s.cfg.OpenRouterEnabled || diffs.stats.files == 0 {
+		return diffs.stats, ""
+	}
+	if recentErr != nil {
+		logger.Warn().Err(recentErr).Msg("fetch recent commits failed")
+	}
+	user, err := buildUserPayload(ev, refKind, refName, diffs, recent, receivedAt)
+	if err != nil {
+		logger.Error().Err(err).Msg("marshal ai payload")
+		return diffs.stats, ""
+	}
+	system, _ := systemPromptFor(s.cfg.AIPersona)
+	sum, err := s.summarise(ctx, system, user)
+	if err != nil {
+		logger.Warn().Err(err).Msg("summarise failed")
+	}
+	return diffs.stats, sum
 }
 
 func parseRef(ref string) (string, string) {

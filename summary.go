@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -27,56 +28,26 @@ type aiCommitPayload struct {
 	Timestamp string `json:"timestamp,omitempty"`
 }
 
-type aiRecentCommitPayload struct {
-	Title         string `json:"title"`
-	CommittedDate string `json:"committed_date,omitempty"`
-}
-
 type aiPushPayload struct {
-	Repository       string                  `json:"repository"`
-	ProjectID        int                     `json:"project_id"`
-	DefaultBranch    string                  `json:"default_branch,omitempty"`
-	Ref              string                  `json:"ref"`
-	CurrentBranch    string                  `json:"current_branch"`
-	URL              string                  `json:"url,omitempty"`
-	Note             string                  `json:"note,omitempty"`
-	PushedBy         string                  `json:"pushed_by,omitempty"`
-	PushReceivedAt   string                  `json:"push_received_at,omitempty"`
-	CommitsInPush    int                     `json:"commits_in_push"`
-	CommitsInPayload int                     `json:"commits_in_payload"`
-	Additions        int                     `json:"additions"`
-	Deletions        int                     `json:"deletions"`
-	FilesChanged     int                     `json:"files_changed"`
-	Commits          []aiCommitPayload       `json:"commits,omitempty"`
-	RecentCommits    []aiRecentCommitPayload `json:"recent_commits,omitempty"`
-	ChangedPaths     []string                `json:"changed_paths"`
-	DiffTruncated    bool                    `json:"diff_truncated"`
-	Diff             string                  `json:"diff"`
-}
-
-func (s *Server) maybeSummarise(
-	ctx context.Context,
-	ev *PushEvent,
-	refKind, refName string,
-	stats diffStats,
-	diffs []DiffEntry,
-	receivedAt time.Time,
-) string {
-	if !s.cfg.OpenRouterEnabled || len(diffs) == 0 {
-		return ""
-	}
-	system, _ := systemPromptFor(s.cfg.AIPersona)
-	user, err := s.buildUserPayload(ctx, ev, refKind, refName, stats, diffs, receivedAt)
-	if err != nil {
-		s.log.Error().Err(err).Msg("marshal ai payload")
-		return ""
-	}
-	sum, err := s.summarise(ctx, system, user)
-	if err != nil {
-		s.log.Warn().Err(err).Msg("summarise failed")
-		return ""
-	}
-	return sum
+	Repository       string            `json:"repository"`
+	ProjectID        int               `json:"project_id"`
+	DefaultBranch    string            `json:"default_branch,omitempty"`
+	Ref              string            `json:"ref"`
+	CurrentBranch    string            `json:"current_branch"`
+	URL              string            `json:"url,omitempty"`
+	Note             string            `json:"note,omitempty"`
+	PushedBy         string            `json:"pushed_by,omitempty"`
+	PushReceivedAt   string            `json:"push_received_at,omitempty"`
+	CommitsInPush    int               `json:"commits_in_push"`
+	CommitsInPayload int               `json:"commits_in_payload"`
+	Additions        int               `json:"additions"`
+	Deletions        int               `json:"deletions"`
+	FilesChanged     int               `json:"files_changed"`
+	Commits          []aiCommitPayload `json:"commits,omitempty"`
+	RecentCommits    []repoCommit      `json:"recent_commits,omitempty"`
+	ChangedPaths     []string          `json:"changed_paths"`
+	DiffTruncated    bool              `json:"diff_truncated"`
+	Diff             string            `json:"diff"`
 }
 
 func diffBaseNote(ev *PushEvent, refKind, refName string) string {
@@ -133,47 +104,13 @@ func commitPayloads(commits []Commit) []aiCommitPayload {
 	return out
 }
 
-func changedPaths(diffs []DiffEntry) []string {
-	out := make([]string, 0, len(diffs))
-	for _, d := range diffs {
-		out = append(out, diffPathLabel(d))
-	}
-	return out
-}
-
-func (s *Server) fetchRecentCommitsPayload(
-	ctx context.Context,
-	projectID int,
-	ref string,
-) []aiRecentCommitPayload {
-	cs, err := s.fetchRecentCommits(ctx, projectID, ref)
-	if err != nil {
-		s.log.Warn().Err(err).Msg("fetch recent commits failed")
-		return nil
-	}
-	out := make([]aiRecentCommitPayload, 0, len(cs))
-	for _, c := range cs {
-		out = append(out, aiRecentCommitPayload{
-			Title:         c.Title,
-			CommittedDate: formatTS(c.CommittedDate),
-		})
-	}
-	return out
-}
-
-func (s *Server) buildUserPayload(
-	ctx context.Context,
+func buildUserPayload(
 	ev *PushEvent,
 	refKind, refName string,
-	stats diffStats,
-	diffs []DiffEntry,
+	diffs changes,
+	recent []repoCommit,
 	receivedAt time.Time,
 ) (string, error) {
-	diffText, truncated := buildDiffForAI(
-		diffs,
-		s.cfg.DiffMaxLinesAI,
-		s.cfg.DiffMaxBytesPerFile,
-	)
 	payload := aiPushPayload{
 		Repository:       ev.Project.PathWithNamespace,
 		ProjectID:        ev.ProjectID,
@@ -186,17 +123,18 @@ func (s *Server) buildUserPayload(
 		PushReceivedAt:   formatTime(receivedAt),
 		CommitsInPush:    ev.TotalCommitsCount,
 		CommitsInPayload: len(ev.Commits),
-		Additions:        stats.additions,
-		Deletions:        stats.deletions,
-		FilesChanged:     stats.files,
+		Additions:        diffs.stats.additions,
+		Deletions:        diffs.stats.deletions,
+		FilesChanged:     diffs.stats.files,
 		Commits:          commitPayloads(ev.Commits),
-		RecentCommits:    s.fetchRecentCommitsPayload(ctx, ev.ProjectID, ev.After),
-		ChangedPaths:     changedPaths(diffs),
-		DiffTruncated:    truncated || stats.partial,
-		Diff:             diffText,
+		RecentCommits:    recent,
+		ChangedPaths:     diffs.paths,
+		DiffTruncated:    diffs.truncated || diffs.stats.partial,
+		Diff:             strings.Join(diffs.preview, ""),
 	}
-	b, err := json.Marshal(payload)
-	return string(b), err
+	var b strings.Builder
+	err := jsonv2.MarshalWrite(&b, payload, json.DefaultOptionsV1())
+	return b.String(), err
 }
 
 type chatReq struct {
@@ -344,21 +282,20 @@ func (s *Server) summarise(
 			resp.StatusCode, cr.Error.Message)
 	case resp.StatusCode != http.StatusOK:
 		return "", fmt.Errorf("openrouter %d: %s",
-			resp.StatusCode, truncate(string(rb), aiErrPreviewBytes))
+			resp.StatusCode, truncate(rb, aiErrPreviewBytes))
 	case err != nil:
 		return "", fmt.Errorf("openrouter decode: %w (body: %s)",
-			err, truncate(string(rb), aiErrPreviewBytes))
+			err, truncate(rb, aiErrPreviewBytes))
 	case len(cr.Choices) == 0:
 		return "", errors.New("no choices in response")
 	}
 	return strings.TrimSpace(cr.Choices[0].Message.Content), nil
 }
 
-const displayTZOffsetSec = 3 * 60 * 60
+var displayTZ = time.FixedZone("UTC+3", 3*60*60)
 
 func formatTime(t time.Time) string {
-	return t.In(time.FixedZone("UTC+3", displayTZOffsetSec)).
-		Format("2006-01-02 15:04 MST")
+	return t.In(displayTZ).Format("2006-01-02 15:04 MST")
 }
 
 func formatTS(ts string) string {
@@ -372,7 +309,7 @@ func formatTS(ts string) string {
 	return formatTime(t)
 }
 
-func runeSafeCut(s string, n int) string {
+func runeSafeCut(s []byte, n int) []byte {
 	if len(s) <= n {
 		return s
 	}
@@ -382,39 +319,41 @@ func runeSafeCut(s string, n int) string {
 	return s[:n]
 }
 
-func truncate(s string, n int) string {
+func truncate(s []byte, n int) string {
 	if len(s) <= n {
-		return s
+		return string(s)
 	}
-	return runeSafeCut(s, n) + "…"
+	return string(runeSafeCut(s, n)) + "…"
 }
 
-func buildDiffForAI(diffs []DiffEntry, maxLines, maxBytesPerFile int) (string, bool) {
-	var b strings.Builder
-	remaining := maxLines
-	truncated := false
-	for _, d := range diffs {
-		if remaining <= 0 {
-			b.WriteString("\n… [additional files truncated]\n")
-			truncated = true
-			break
-		}
-		fmt.Fprintf(&b, "--- %s\n", diffPathLabel(d))
-		diff := runeSafeCut(d.Diff, maxBytesPerFile)
-		cut := len(diff) < len(d.Diff)
-		for line := range strings.SplitSeq(strings.TrimSuffix(diff, "\n"), "\n") {
-			if remaining == 0 {
-				cut = true
-				break
-			}
-			b.WriteString(line)
-			b.WriteByte('\n')
-			remaining--
-		}
-		if cut {
-			b.WriteString("… [file truncated]\n")
-			truncated = true
-		}
+func (c *changes) addPreview(file DiffEntry) {
+	path := diffPathLabel(file)
+	c.paths = append(c.paths, path)
+	switch c.remaining {
+	case -1:
+		return
+	case 0:
+		c.preview = append(c.preview, "\n… [additional files truncated]\n")
+		c.remaining = -1
+		c.truncated = true
+		return
 	}
-	return b.String(), truncated
+	diff := runeSafeCut(file.Diff, c.maxBytes)
+	cut := len(diff) < len(file.Diff)
+	diff = bytes.TrimSuffix(diff, []byte("\n"))
+	lines := bytes.Count(diff, []byte("\n")) + 1
+	if lines > c.remaining {
+		end := 0
+		for range c.remaining {
+			end += bytes.IndexByte(diff[end:], '\n') + 1
+		}
+		diff = diff[:end-1]
+		cut = true
+	}
+	c.preview = append(c.preview, "--- ", path, "\n", string(diff), "\n")
+	c.remaining -= min(c.remaining, lines)
+	if cut {
+		c.preview = append(c.preview, "… [file truncated]\n")
+		c.truncated = true
+	}
 }
