@@ -2,22 +2,14 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
-	"encoding/json"
-	jsonv2 "encoding/json/v2"
+	"encoding/json/v2"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
-)
-
-const (
-	summaryMaxTokens   = 4096
-	aiResponseMaxBytes = 1 << 20
-	aiErrPreviewBytes  = 256
 )
 
 type aiCommitPayload struct {
@@ -29,112 +21,106 @@ type aiCommitPayload struct {
 }
 
 type aiPushPayload struct {
-	Repository       string            `json:"repository"`
-	ProjectID        int               `json:"project_id"`
-	DefaultBranch    string            `json:"default_branch,omitempty"`
-	Ref              string            `json:"ref"`
-	CurrentBranch    string            `json:"current_branch"`
-	URL              string            `json:"url,omitempty"`
-	Note             string            `json:"note,omitempty"`
-	PushedBy         string            `json:"pushed_by,omitempty"`
-	PushReceivedAt   string            `json:"push_received_at,omitempty"`
-	CommitsInPush    int               `json:"commits_in_push"`
-	CommitsInPayload int               `json:"commits_in_payload"`
-	Additions        int               `json:"additions"`
-	Deletions        int               `json:"deletions"`
-	FilesChanged     int               `json:"files_changed"`
-	Commits          []aiCommitPayload `json:"commits,omitempty"`
-	RecentCommits    []repoCommit      `json:"recent_commits,omitempty"`
-	ChangedPaths     []string          `json:"changed_paths"`
-	DiffTruncated    bool              `json:"diff_truncated"`
-	Diff             string            `json:"diff"`
+	Repository       string `json:"repository"`
+	ProjectID        int    `json:"project_id"`
+	DefaultBranch    string `json:"default_branch,omitempty"`
+	Ref              string `json:"ref"`
+	CurrentBranch    string `json:"current_branch"`
+	URL              string `json:"url,omitempty"`
+	Note             string `json:"note,omitempty"`
+	PushedBy         string `json:"pushed_by,omitempty"`
+	PushReceivedAt   string `json:"push_received_at,omitempty"`
+	CommitsInPush    int    `json:"commits_in_push"`
+	CommitsInPayload int    `json:"commits_in_payload"`
+	diffStats
+	Commits       []aiCommitPayload `json:"commits,omitempty"`
+	RecentCommits []repoCommit      `json:"recent_commits,omitempty"`
+	ChangedPaths  []string          `json:"changed_paths"`
+	DiffTruncated bool              `json:"diff_truncated"`
+	Diff          string            `json:"diff"`
 }
 
-func diffBaseNote(ev *PushEvent, refKind, refName string) string {
-	if !isZeroSHA(ev.Before) {
-		return ""
-	}
-	if compareFrom(ev, refName) != "" {
-		return fmt.Sprintf(
-			"new %s; diff shown is %s relative to default branch %s",
-			refKind, refKind, ev.Project.DefaultBranch,
-		)
-	}
-	return fmt.Sprintf(
-		"new %s with no diff base; diff and stats cover only the latest commit, though %d commit(s) were pushed",
-		refKind,
-		ev.TotalCommitsCount,
-	)
+func (c Commit) title() string {
+	first, _, _ := strings.Cut(strings.TrimSpace(c.Message), "\n")
+	return strings.TrimSpace(cmp.Or(first, c.Title))
 }
 
-func pushedByString(ev *PushEvent) string {
+func (c Commit) payload() aiCommitPayload {
+	_, body, _ := strings.Cut(strings.TrimSpace(c.Message), "\n")
+	author := cmp.Or(c.Author.Name, c.Author.Email)
+	if c.Author.Name != "" && c.Author.Email != "" {
+		author += " <" + c.Author.Email + ">"
+	}
+	return aiCommitPayload{
+		SHA: shortSHA(c.ID), Title: c.title(), Body: strings.TrimSpace(body),
+		Author: author, Timestamp: formatTS(c.Timestamp),
+	}
+}
+
+func (s *Server) summarise(ctx context.Context, p push, diffs changes, recent []repoCommit) (string, error) {
+	ev := p.PushEvent
+	pushedBy := ev.UserName
 	if ev.UserUsername != "" {
-		return fmt.Sprintf("%s (@%s)", ev.UserName, ev.UserUsername)
+		pushedBy += " (@" + ev.UserUsername + ")"
 	}
-	return ev.UserName
-}
-
-func commitAuthorString(c Commit) string {
-	switch {
-	case c.Author.Name != "" && c.Author.Email != "":
-		return fmt.Sprintf("%s <%s>", c.Author.Name, c.Author.Email)
-	case c.Author.Name != "":
-		return c.Author.Name
-	default:
-		return c.Author.Email
-	}
-}
-
-func commitBody(message string) string {
-	_, rest, _ := strings.Cut(strings.TrimSpace(message), "\n")
-	return strings.TrimSpace(rest)
-}
-
-func commitPayloads(commits []Commit) []aiCommitPayload {
-	out := make([]aiCommitPayload, 0, len(commits))
-	for _, c := range commits {
-		out = append(out, aiCommitPayload{
-			SHA:       shortSHA(c.ID),
-			Title:     commitTitle(c.Message, c.Title),
-			Body:      commitBody(c.Message),
-			Author:    commitAuthorString(c),
-			Timestamp: formatTS(c.Timestamp),
-		})
-	}
-	return out
-}
-
-func buildUserPayload(
-	ev *PushEvent,
-	refKind, refName string,
-	diffs changes,
-	recent []repoCommit,
-	receivedAt time.Time,
-) (string, error) {
 	payload := aiPushPayload{
 		Repository:       ev.Project.PathWithNamespace,
 		ProjectID:        ev.ProjectID,
 		DefaultBranch:    ev.Project.DefaultBranch,
 		Ref:              ev.Ref,
-		CurrentBranch:    refName,
+		CurrentBranch:    p.name,
 		URL:              ev.Project.WebURL,
-		Note:             diffBaseNote(ev, refKind, refName),
-		PushedBy:         pushedByString(ev),
-		PushReceivedAt:   formatTime(receivedAt),
+		Note:             p.note,
+		PushedBy:         pushedBy,
+		PushReceivedAt:   formatTime(p.receivedAt),
 		CommitsInPush:    ev.TotalCommitsCount,
 		CommitsInPayload: len(ev.Commits),
-		Additions:        diffs.stats.additions,
-		Deletions:        diffs.stats.deletions,
-		FilesChanged:     diffs.stats.files,
-		Commits:          commitPayloads(ev.Commits),
+		diffStats:        diffs.stats,
 		RecentCommits:    recent,
 		ChangedPaths:     diffs.paths,
 		DiffTruncated:    diffs.truncated || diffs.stats.partial,
 		Diff:             strings.Join(diffs.preview, ""),
 	}
-	var b strings.Builder
-	err := jsonv2.MarshalWrite(&b, payload, json.DefaultOptionsV1())
-	return b.String(), err
+	for _, c := range ev.Commits {
+		payload.Commits = append(payload.Commits, c.payload())
+	}
+	var user strings.Builder
+	if err := json.MarshalWrite(&user, &payload); err != nil {
+		return "", err
+	}
+	body, err := json.Marshal(chatReq{
+		Model: s.cfg.OpenRouterModel, Verbosity: "low", MaxTokens: 4096,
+		Messages: []chatMsg{
+			{Role: "system", Content: prompts[s.cfg.AIPersona]},
+			{Role: "user", Content: user.String()},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	headers := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + s.cfg.OpenRouterAPIKey}}
+	if s.cfg.OpenRouterProxyKey != "" {
+		headers.Set("X-Cmld-Aig-Proxy-Key", s.cfg.OpenRouterProxyKey)
+	}
+	var reply struct {
+		Choices []struct {
+			Message chatMsg `json:"message"`
+			Finish  string  `json:"finish_reason"`
+		} `json:"choices"`
+		Error *struct{} `json:"error"`
+	}
+	if _, err := s.request(ctx, s.cfg.OpenRouterBaseURL+"/chat/completions", headers, bytes.NewReader(body), s.cfg.OpenRouterTimeout, &reply); err != nil {
+		return "", err
+	}
+	if reply.Error != nil || len(reply.Choices) == 0 {
+		return "", errors.New("no completion")
+	}
+	choice := reply.Choices[0]
+	text := strings.TrimSpace(choice.Message.Content)
+	if text == "" || choice.Finish != "" && choice.Finish != "stop" {
+		return "", errors.New("incomplete summary")
+	}
+	return text, nil
 }
 
 type chatReq struct {
@@ -149,16 +135,8 @@ type chatMsg struct {
 	Content string `json:"content"`
 }
 
-type chatResp struct {
-	Choices []struct {
-		Message chatMsg `json:"message"`
-	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error,omitempty"`
-}
-
-const summarySystemPromptDefault = `<role>
+var prompts = map[string]string{
+	aiPersonaSummary: `<role>
 You summarize Git push diffs into single-sentence updates for an engineering team's chat.
 </role>
 
@@ -186,9 +164,8 @@ Treat commit messages as hints; base the summary primarily on the changed paths 
 - For a trivial diff (typo, formatting, version bump), say so explicitly and name the trivial change
 - For a diff with several changes, lead with the single most consequential one and briefly mention the rest
 - When the diff is too thin to tell what substantively changed, say that within the contract rather than guessing
-</content_guidance>`
-
-const summarySystemPromptDedAndrey = `<role>
+</content_guidance>`,
+	aiPersonaDedAndrey: `<role>
 Ты — Дед Андрей (Ded Andrey), умный, сварливый комментатор Git-пушей для командного чата.
 Ты говоришь как злой дворовый дед, материшься и иногда используешь советские обороты, но не повторяешь одни и те же штампы.
 </role>
@@ -223,73 +200,7 @@ const summarySystemPromptDedAndrey = `<role>
 - Для мелкой правки обматери сам факт отдельного push ради такой мелочи
 - Если данных недостаточно даже для определения области, прямо скажи, что по обрубку ничего не понять
 - Ругай push, код и происходящее, спокойно называй и оскорбляй конкретного автора
-</content_rules>`
-
-func systemPromptFor(persona string) (string, bool) {
-	switch persona {
-	case aiPersonaSummary:
-		return summarySystemPromptDefault, true
-	case aiPersonaDedAndrey:
-		return summarySystemPromptDedAndrey, true
-	default:
-		return "", false
-	}
-}
-
-func (s *Server) summarise(
-	ctx context.Context,
-	system, user string,
-) (string, error) {
-	body, err := json.Marshal(chatReq{
-		Model:     s.cfg.OpenRouterModel,
-		Verbosity: "low",
-		MaxTokens: summaryMaxTokens,
-		Messages: []chatMsg{
-			{Role: "system", Content: system},
-			{Role: "user", Content: user},
-		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("openrouter marshal: %w", err)
-	}
-	cctx, cancel := context.WithTimeout(ctx, s.cfg.OpenRouterTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(
-		cctx,
-		http.MethodPost,
-		s.cfg.OpenRouterBaseURL+"/chat/completions",
-		bytes.NewReader(body),
-	)
-	if err != nil {
-		return "", fmt.Errorf("openrouter request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+s.cfg.OpenRouterAPIKey)
-	if s.cfg.OpenRouterProxyKey != "" {
-		req.Header.Set("X-Cmld-Aig-Proxy-Key", s.cfg.OpenRouterProxyKey)
-	}
-	resp, err := s.aiClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("openrouter request: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, aiResponseMaxBytes))
-	var cr chatResp
-	err = json.Unmarshal(rb, &cr)
-	switch {
-	case cr.Error != nil:
-		return "", fmt.Errorf("openrouter %d: %s",
-			resp.StatusCode, cr.Error.Message)
-	case resp.StatusCode != http.StatusOK:
-		return "", fmt.Errorf("openrouter %d: %s",
-			resp.StatusCode, truncate(rb, aiErrPreviewBytes))
-	case err != nil:
-		return "", fmt.Errorf("openrouter decode: %w (body: %s)",
-			err, truncate(rb, aiErrPreviewBytes))
-	case len(cr.Choices) == 0:
-		return "", errors.New("no choices in response")
-	}
-	return strings.TrimSpace(cr.Choices[0].Message.Content), nil
+</content_rules>`,
 }
 
 var displayTZ = time.FixedZone("UTC+3", 3*60*60)
@@ -299,9 +210,6 @@ func formatTime(t time.Time) string {
 }
 
 func formatTS(ts string) string {
-	if ts == "" {
-		return ""
-	}
 	t, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
 		return ""
@@ -317,13 +225,6 @@ func runeSafeCut(s []byte, n int) []byte {
 		n--
 	}
 	return s[:n]
-}
-
-func truncate(s []byte, n int) string {
-	if len(s) <= n {
-		return string(s)
-	}
-	return string(runeSafeCut(s, n)) + "…"
 }
 
 func (c *changes) addPreview(file DiffEntry) {

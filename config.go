@@ -115,17 +115,15 @@ func setupLogger(cfg Config) zerolog.Logger {
 
 func (cfg Config) validate() error {
 	var missing []string
-	if cfg.TelegramToken == "" {
-		missing = append(missing, "telegram-token")
-	}
-	if cfg.TelegramChatID == "" {
-		missing = append(missing, "telegram-chat-id")
-	}
-	if cfg.GitlabBaseURL == "" {
-		missing = append(missing, "gitlab-base-url")
-	}
-	if cfg.GitlabToken == "" {
-		missing = append(missing, "gitlab-token")
+	for _, field := range []struct{ name, value string }{
+		{"telegram-token", cfg.TelegramToken},
+		{"telegram-chat-id", cfg.TelegramChatID},
+		{"gitlab-base-url", cfg.GitlabBaseURL},
+		{"gitlab-token", cfg.GitlabToken},
+	} {
+		if field.value == "" {
+			missing = append(missing, field.name)
+		}
 	}
 	if len(cfg.GitlabSigningKey) == 0 && cfg.GitlabSecretToken == "" {
 		missing = append(missing, "gitlab-signing-token or gitlab-secret-token")
@@ -139,7 +137,7 @@ func (cfg Config) validate() error {
 	if cfg.DiffMaxBytesPerFile <= 0 || cfg.DiffMaxLinesAI <= 0 || cfg.OpenRouterTimeout <= 0 {
 		return errors.New("diff-max-bytes-per-file, diff-max-lines-ai and openrouter-timeout must be > 0")
 	}
-	if _, ok := systemPromptFor(cfg.AIPersona); cfg.OpenRouterEnabled && !ok {
+	if _, ok := prompts[cfg.AIPersona]; cfg.OpenRouterEnabled && !ok {
 		return fmt.Errorf("invalid ai-persona %q: must be %q or %q", cfg.AIPersona, aiPersonaSummary, aiPersonaDedAndrey)
 	}
 	return nil

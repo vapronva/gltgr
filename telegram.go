@@ -1,55 +1,39 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"html"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
-	"unicode/utf16"
+	"unicode/utf8"
 )
 
-const (
-	tgMaxMessageChars      = 4096
-	tgTruncateMarker       = "\n…<i>(truncated)</i>"
-	tgTruncateSuffixBudget = 32
-	tgResponseMaxBytes     = 64 << 10
-	shortSHALen            = 8
-)
-
-func (s *Server) scrubTG(err error) error {
-	return errors.New(strings.ReplaceAll(err.Error(), s.cfg.TelegramToken, "<redacted>"))
-}
+const tgMaxMessageChars = 4096
 
 func (s *Server) sendTelegram(ctx context.Context, text string) error {
 	form := url.Values{
 		"chat_id":                  {s.cfg.TelegramChatID},
-		"text":                     {truncateTelegramHTML(text)},
+		"text":                     {text},
 		"parse_mode":               {"HTML"},
 		"disable_web_page_preview": {"true"},
 	}
 	if s.cfg.TelegramThreadID != 0 {
 		form.Set("message_thread_id", strconv.FormatInt(s.cfg.TelegramThreadID, 10))
 	}
-	u := fmt.Sprintf("%s/bot%s/sendMessage", s.cfg.TelegramBaseURL, s.cfg.TelegramToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(form.Encode()))
-	if err != nil {
-		return s.scrubTG(fmt.Errorf("telegram request: %w", err))
+	endpoint := s.cfg.TelegramBaseURL + "/bot" + s.cfg.TelegramToken + "/sendMessage"
+	headers := http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}
+	var result struct {
+		OK bool
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return s.scrubTG(fmt.Errorf("telegram request: %w", err))
+	if _, err := s.request(ctx, endpoint, headers, strings.NewReader(form.Encode()), defaultHTTPTimeout, &result); err != nil {
+		return errors.New(strings.ReplaceAll(err.Error(), s.cfg.TelegramToken, "<redacted>"))
 	}
-	defer func() { _ = resp.Body.Close() }()
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, tgResponseMaxBytes))
-	if resp.StatusCode != http.StatusOK {
-		return s.scrubTG(fmt.Errorf("telegram %d: %s", resp.StatusCode, bytes.TrimSpace(rb)))
+	if !result.OK {
+		return errors.New("telegram rejected message")
 	}
 	return nil
 }
@@ -59,7 +43,7 @@ func escapeLine(s string) string {
 }
 
 func telegramLink(href, label string) string {
-	return fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(href), escapeLine(label))
+	return `<a href="` + html.EscapeString(href) + `">` + escapeLine(label) + "</a>"
 }
 
 func repoLink(p Project) string {
@@ -67,59 +51,110 @@ func repoLink(p Project) string {
 }
 
 func refLink(p Project, kind, name string) string {
+	route := "/-/tree/"
 	if kind == "tag" {
-		return telegramLink(p.WebURL+"/-/tags/"+url.PathEscape(name), name)
+		route = "/-/tags/"
 	}
-	return telegramLink(p.WebURL+"/-/tree/"+url.PathEscape(name), name)
+	return telegramLink(p.WebURL+route+url.PathEscape(name), name)
 }
 
-func formatMessage(
-	ev *PushEvent,
-	refKind, refName string,
-	stats diffStats,
-	summary string,
-) string {
+type notification struct {
+	parts    []string
+	text     strings.Builder
+	chars    int
+	entities int
+}
+
+func (n *notification) flush() {
+	n.parts = append(n.parts, n.text.String())
+	n.text.Reset()
+	n.chars, n.entities = 0, 0
+}
+
+func visibleLength(markup string) int {
+	chars := 0
+	for markup != "" {
+		raw, tag, _ := strings.Cut(markup, "<")
+		chars += utf8.RuneCountInString(html.UnescapeString(raw))
+		_, markup, _ = strings.Cut(tag, ">")
+	}
+	return chars
+}
+
+func (n *notification) line(prefix, text, suffix string) {
+	text = strings.Join(strings.Fields(text), " ")
+	for {
+		width := visibleLength(prefix)
+		room := tgMaxMessageChars - n.chars - width
+		end := len(text)
+		if room >= 0 {
+			for i := range text {
+				if room == 0 {
+					end = i
+					break
+				}
+				room--
+			}
+		}
+		line := prefix + html.EscapeString(text[:end]) + suffix
+		entities := strings.Count(line, "</")
+		fitsAlone := n.chars > 0 && end < len(text) && width+utf8.RuneCountInString(text) <= tgMaxMessageChars
+		if n.chars > 0 && (room < 0 || end == 0 && text != "" || fitsAlone || n.text.Len()+len(line) > 32768 || n.entities+entities > 100) {
+			n.flush()
+			prefix = strings.TrimLeft(prefix, "\n")
+			continue
+		}
+		n.text.WriteString(line)
+		n.chars = tgMaxMessageChars - room
+		n.entities += entities
+		if end == len(text) {
+			return
+		}
+		n.flush()
+		text, prefix = text[end:], ""
+		if suffix != "" {
+			prefix = "<i>"
+		}
+	}
+}
+
+func (p push) messages(stats diffStats, summary string) []string {
+	ev := p.PushEvent
 	var b strings.Builder
 	fmt.Fprintf(&b, "<b>[%s:%s]</b> %d new %s by %s",
-		repoLink(ev.Project), refLink(ev.Project, refKind, refName),
-		ev.TotalCommitsCount, plural(ev.TotalCommitsCount, "commit"),
-		escapeLine(ev.UserName))
+		repoLink(ev.Project), refLink(ev.Project, p.kind, p.name),
+		ev.TotalCommitsCount, plural(ev.TotalCommitsCount, "commit"), escapeLine(ev.UserName))
 	if ev.UserUsername != "" {
 		fmt.Fprintf(&b, " (<code>%s</code>)", escapeLine(ev.UserUsername))
 	}
-	b.WriteString("\n")
+	b.WriteByte('\n')
 	if isZeroSHA(ev.Before) {
-		fmt.Fprintf(&b, "// new %s\n", refKind)
+		fmt.Fprintf(&b, "// new %s\n", p.kind)
 	}
+	var message notification
+	message.line(b.String(), "", "")
 	for _, c := range ev.Commits {
-		fmt.Fprintf(&b, "\n[%s] %s",
-			telegramLink(c.URL, shortSHA(c.ID)), escapeLine(commitTitle(c.Message, c.Title)))
+		message.line("\n["+telegramLink(c.URL, shortSHA(c.ID))+"] ", c.title(), "")
 	}
-	if ev.TotalCommitsCount > len(ev.Commits) {
-		fmt.Fprintf(&b, "\n\n<i>… and %d more (gitlab caps payload at 20)</i>",
-			ev.TotalCommitsCount-len(ev.Commits))
+	if n := ev.TotalCommitsCount - len(ev.Commits); n > 0 {
+		message.line(fmt.Sprintf("\n\n<i>… and %d more</i>", n), "", "")
 	}
-	b.WriteString(diffLine(ev, refName, stats))
+	message.line(diffLine(p.link, stats), "", "")
 	if summary != "" {
-		fmt.Fprintf(&b, "\n// <i>%s</i>", escapeLine(summary))
+		message.line("\n// <i>", summary, "</i>")
 	}
-	return b.String()
+	message.flush()
+	return message.parts
 }
 
-func diffLine(ev *PushEvent, refName string, stats diffStats) string {
-	label := "full diff"
-	if compareFrom(ev, refName) == "" {
-		label = "latest commit"
+func diffLine(link string, stats diffStats) string {
+	if stats.Files == 0 && !stats.unavailable {
+		return ""
 	}
-	link := telegramLink(fullDiffURL(ev, refName), label)
 	if stats.unavailable {
 		return "\n\n// diff stats unavailable, " + link
 	}
-	if stats.files == 0 {
-		return ""
-	}
-	totals := fmt.Sprintf("+%d/−%d across %d %s",
-		stats.additions, stats.deletions, stats.files, plural(stats.files, "file"))
+	totals := fmt.Sprintf("+%d/−%d across %d %s", stats.Additions, stats.Deletions, stats.Files, plural(stats.Files, "file"))
 	if stats.partial {
 		totals = "partial totals " + totals
 	}
@@ -134,57 +169,5 @@ func plural(n int, word string) string {
 }
 
 func shortSHA(id string) string {
-	if len(id) > shortSHALen {
-		return id[:shortSHALen]
-	}
-	return id
-}
-
-func commitTitle(message, title string) string {
-	first, _, _ := strings.Cut(strings.TrimSpace(message), "\n")
-	if first = strings.TrimSpace(first); first != "" {
-		return first
-	}
-	return strings.TrimSpace(title)
-}
-
-func visibleUTF16Len(s string) int {
-	var b strings.Builder
-	inTag := false
-	for _, r := range s {
-		switch {
-		case r == '<':
-			inTag = true
-		case r == '>':
-			inTag = false
-		case !inTag:
-			b.WriteRune(r)
-		}
-	}
-	n := 0
-	for _, r := range html.UnescapeString(b.String()) {
-		n += utf16.RuneLen(r)
-	}
-	return n
-}
-
-func truncateTelegramHTML(text string) string {
-	if visibleUTF16Len(text) <= tgMaxMessageChars {
-		return text
-	}
-	budget := tgMaxMessageChars - tgTruncateSuffixBudget
-	var b strings.Builder
-	used := 0
-	for line := range strings.SplitSeq(text, "\n") {
-		w := visibleUTF16Len(line)
-		if used+w > budget {
-			break
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(line)
-		used += w + 1
-	}
-	return b.String() + tgTruncateMarker
+	return id[:min(8, len(id))]
 }

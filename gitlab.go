@@ -3,37 +3,27 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
-const (
-	errBodyPreviewBytes = 512
-	recentCommitsCount  = 20
-	commitDiffPerPage   = 100
-)
-
-type CompareResponse struct {
-	Diffs    changes `json:"diffs"`
-	TimedOut bool    `json:"compare_timeout"`
-}
+const commitDiffPerPage = 100
 
 type DiffEntry struct {
-	OldPath     string `json:"old_path"`
-	NewPath     string `json:"new_path"`
-	NewFile     bool   `json:"new_file"`
-	DeletedFile bool   `json:"deleted_file"`
-	RenamedFile bool   `json:"renamed_file"`
-	Collapsed   bool   `json:"collapsed"`
-	TooLarge    bool   `json:"too_large"`
-	Diff        patch  `json:"diff"`
+	OldPath     string
+	NewPath     string
+	NewFile     bool
+	DeletedFile bool
+	RenamedFile bool
+	Collapsed   bool
+	TooLarge    bool
+	Diff        patch
 }
 
 type patch []byte
@@ -42,20 +32,14 @@ func (p *patch) UnmarshalJSON(data []byte) error {
 	if string(data) == "null" {
 		return nil
 	}
-	buf, err := jsontext.AppendUnquote((*p)[:0], data)
-	if err != nil {
-		var text string
-		if err := json.Unmarshal(data, &text); err != nil {
-			return err
-		}
-		buf = []byte(text)
-	}
-	*p = buf
-	return nil
+	var err error
+	*p, err = jsontext.AppendUnquote((*p)[:0], data)
+	return err
 }
 
 type changes struct {
 	stats     diffStats
+	decoded   bool
 	paths     []string
 	preview   []string
 	truncated bool
@@ -68,16 +52,13 @@ func (c *changes) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if err != nil {
 		return err
 	}
-	if start.Kind() == 'n' {
-		return nil
-	}
 	if start.Kind() != '[' {
 		return errors.New("expected a GitLab diff array")
 	}
 	var file DiffEntry
 	for dec.PeekKind() != ']' {
 		file = DiffEntry{Diff: file.Diff[:0]}
-		if err := jsonv2.UnmarshalDecode(dec, &file); err != nil {
+		if err := json.UnmarshalDecode(dec, &file); err != nil {
 			return err
 		}
 		c.stats.add(file)
@@ -85,70 +66,129 @@ func (c *changes) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 			c.addPreview(file)
 		}
 	}
+	c.decoded = true
 	_, err = dec.ReadToken()
 	return err
 }
 
 type diffStats struct {
-	additions   int
-	deletions   int
-	files       int
+	Additions   int `json:"additions"`
+	Deletions   int `json:"deletions"`
+	Files       int `json:"files_changed"`
 	partial     bool
 	unavailable bool
 }
 
-func (s *Server) gitlabGetJSON(ctx context.Context, endpoint, what string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return fmt.Errorf("%s request: %w", what, err)
+func (s *Server) gitlab(ctx context.Context, path string, out any) (http.Header, error) {
+	return s.request(ctx, s.cfg.GitlabBaseURL+path, http.Header{"Private-Token": {s.cfg.GitlabToken}}, nil, defaultHTTPTimeout, out)
+}
+
+func (s *Server) commitStats(ctx context.Context, ev *PushEvent, from string) *diffStats {
+	if ev.Project.PathWithNamespace == "" {
+		return nil
 	}
-	req.Header.Set("Private-Token", s.cfg.GitlabToken)
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("%s request: %w", what, err)
+	query := fmt.Sprintf(`{
+ project(fullPath: %q) {
+  id
+  repository {
+   commit(ref: %q) {
+    parentSha
+    diffStatsSummary { additions deletions files_changed: fileCount }
+   }
+  }
+ }
+}`, ev.Project.PathWithNamespace, ev.After)
+	var reply struct {
+		Errors []struct{}
+		Data   struct {
+			Project struct {
+				ID         string
+				Repository struct {
+					Commit struct {
+						ParentSHA        string
+						DiffStatsSummary *diffStats
+					}
+				}
+			}
+		}
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyPreviewBytes))
-		return fmt.Errorf("%s %d: %s", what, resp.StatusCode, bytes.TrimSpace(b))
+	if _, err := s.gitlab(ctx, "/api/graphql?query="+url.QueryEscape(query), &reply); err != nil {
+		s.log.Debug().Err(err).Msg("commit stats unavailable")
+		return nil
 	}
-	err = jsonv2.UnmarshalRead(resp.Body, out, json.DefaultOptionsV1(), json.ReportErrorsWithLegacySemantics(false))
-	if err != nil {
-		return fmt.Errorf("%s decode: %w", what, err)
+	project := reply.Data.Project
+	commit := project.Repository.Commit
+	stats := commit.DiffStatsSummary
+	if len(reply.Errors) > 0 || stats == nil {
+		s.log.Debug().Msg("no GraphQL commit stats")
+		return nil
 	}
-	return nil
+	if stats.Files == 0 || from != "" && commit.ParentSHA != from {
+		return nil
+	}
+	if project.ID != fmt.Sprintf("gid://gitlab/Project/%d", ev.ProjectID) {
+		return nil
+	}
+	return stats
 }
 
 func (s *Server) fetchDiffs(ctx context.Context, ev *PushEvent, from string) (changes, error) {
-	var cmp CompareResponse
+	var diffs changes
 	if s.cfg.OpenRouterEnabled {
-		cmp.Diffs.remaining = s.cfg.DiffMaxLinesAI
-		cmp.Diffs.maxBytes = s.cfg.DiffMaxBytesPerFile
+		diffs.remaining = s.cfg.DiffMaxLinesAI
+		diffs.maxBytes = s.cfg.DiffMaxBytesPerFile
 	}
+	single := from == "" || from == ev.Before && ev.TotalCommitsCount == 1
+	if single && !s.cfg.OpenRouterEnabled {
+		if stats := s.commitStats(ctx, ev, from); stats != nil {
+			return changes{stats: *stats}, nil
+		}
+	}
+	err := s.readDiff(ctx, ev, from, &diffs)
+	if !s.cfg.OpenRouterEnabled || !single || from != "" && err == nil && !diffs.stats.partial {
+		return diffs, err
+	}
+	stats := s.commitStats(ctx, ev, from)
+	if stats == nil {
+		return diffs, err
+	}
+	if err != nil {
+		diffs = changes{}
+	}
+	diffs.truncated = diffs.truncated || *stats != diffs.stats
+	diffs.stats = *stats
+	return diffs, nil
+}
+
+func (s *Server) readDiff(ctx context.Context, ev *PushEvent, from string, diffs *changes) error {
+	repo := fmt.Sprintf("/api/v4/projects/%d/repository/", ev.ProjectID)
 	if from != "" {
-		u := fmt.Sprintf(
-			"%s/api/v4/projects/%d/repository/compare?from=%s&to=%s&unidiff=true&straight=%t",
-			s.cfg.GitlabBaseURL, ev.ProjectID, url.QueryEscape(from), url.QueryEscape(ev.After), isStraightCompare(ev),
-		)
-		if err := s.gitlabGetJSON(ctx, u, "compare", &cmp); err != nil {
-			return changes{}, err
+		cmp := struct {
+			Diffs    *changes `json:"diffs"`
+			TimedOut bool     `json:"compare_timeout"`
+		}{Diffs: diffs}
+		path := fmt.Sprintf("compare?from=%s&to=%s&unidiff=true&straight=%t", url.QueryEscape(from), url.QueryEscape(ev.After), !isZeroSHA(ev.Before))
+		if _, err := s.gitlab(ctx, repo+path, &cmp); err != nil {
+			return err
 		}
-		if cmp.TimedOut {
-			return changes{}, errors.New("compare timed out on the GitLab side")
+		if !diffs.decoded || cmp.TimedOut && diffs.stats.Files == 0 {
+			return errors.New("incomplete GitLab comparison")
 		}
-		return cmp.Diffs, nil
+		diffs.stats.partial = diffs.stats.partial || cmp.TimedOut
+		return nil
 	}
 	for page := 1; ; page++ {
-		u := fmt.Sprintf(
-			"%s/api/v4/projects/%d/repository/commits/%s/diff?per_page=%d&page=%d",
-			s.cfg.GitlabBaseURL, ev.ProjectID, url.PathEscape(ev.After), commitDiffPerPage, page,
-		)
-		before := cmp.Diffs.stats.files
-		if err := s.gitlabGetJSON(ctx, u, "commit diff", &cmp.Diffs); err != nil {
-			return changes{}, err
+		path := fmt.Sprintf("commits/%s/diff?per_page=%d&page=%d", url.PathEscape(ev.After), commitDiffPerPage, page)
+		before := diffs.stats.Files
+		h, err := s.gitlab(ctx, repo+path, diffs)
+		if err != nil {
+			return err
 		}
-		if cmp.Diffs.stats.files-before < commitDiffPerPage {
-			return cmp.Diffs, nil
+		if h.Get("X-Next-Page") != "" || strings.Contains(h.Get("Link"), `rel="next"`) {
+			continue
+		}
+		if h.Values("X-Next-Page") != nil || diffs.stats.Files-before < commitDiffPerPage {
+			return nil
 		}
 	}
 }
@@ -159,12 +199,9 @@ type repoCommit struct {
 }
 
 func (s *Server) fetchRecentCommits(ctx context.Context, projectID int, ref string) ([]repoCommit, error) {
-	u := fmt.Sprintf(
-		"%s/api/v4/projects/%d/repository/commits?ref_name=%s&per_page=%d",
-		s.cfg.GitlabBaseURL, projectID, url.QueryEscape(ref), recentCommitsCount,
-	)
+	path := fmt.Sprintf("/api/v4/projects/%d/repository/commits?ref_name=%s&per_page=20", projectID, url.QueryEscape(ref))
 	var cs []repoCommit
-	if err := s.gitlabGetJSON(ctx, u, "commits", &cs); err != nil {
+	if _, err := s.gitlab(ctx, path, &cs); err != nil {
 		return nil, err
 	}
 	for i := range cs {
@@ -177,35 +214,46 @@ func isZeroSHA(sha string) bool {
 	return sha != "" && strings.Trim(sha, "0") == ""
 }
 
-func compareFrom(ev *PushEvent, refName string) string {
-	if !isZeroSHA(ev.Before) {
-		return ev.Before
-	}
-	if ev.Project.DefaultBranch == refName {
-		return ""
-	}
-	return ev.Project.DefaultBranch
+type push struct {
+	*PushEvent
+	kind       string
+	name       string
+	from       string
+	link       string
+	note       string
+	receivedAt time.Time
 }
 
-func isStraightCompare(ev *PushEvent) bool {
-	return !isZeroSHA(ev.Before)
-}
-
-func fullDiffURL(ev *PushEvent, refName string) string {
-	from := compareFrom(ev, refName)
-	if from == "" {
-		return fmt.Sprintf("%s/-/commit/%s", ev.Project.WebURL, ev.After)
+func preparePush(ev *PushEvent) push {
+	p := push{PushEvent: ev, kind: "ref", name: ev.Ref, from: ev.Before, receivedAt: time.Now()}
+	if name, ok := strings.CutPrefix(ev.Ref, "refs/heads/"); ok {
+		p.kind, p.name = "branch", name
 	}
-	dots := "..."
-	if isStraightCompare(ev) {
-		dots = ".."
+	if name, ok := strings.CutPrefix(ev.Ref, "refs/tags/"); ok {
+		p.kind, p.name = "tag", name
 	}
-	return fmt.Sprintf("%s/-/compare/%s%s%s?from_project_id=%d",
-		ev.Project.WebURL, url.PathEscape(from), dots, ev.After, ev.ProjectID)
+	dots := ".."
+	if isZeroSHA(ev.After) {
+		return p
+	}
+	if isZeroSHA(ev.Before) {
+		p.from = ev.Project.DefaultBranch
+		if p.from == "" || p.kind == "branch" && p.from == p.name {
+			p.from = ""
+			p.link = telegramLink(ev.Project.WebURL+"/-/commit/"+ev.After, "latest commit")
+			p.note = fmt.Sprintf("new %s with no diff base; diff and stats cover only the latest commit, though %d commit(s) were pushed", p.kind, ev.TotalCommitsCount)
+			return p
+		}
+		dots = "..."
+		p.note = fmt.Sprintf("new %s; diff shown is %s relative to default branch %s", p.kind, p.kind, p.from)
+	}
+	href := fmt.Sprintf("%s/-/compare/%s%s%s?from_project_id=%d", ev.Project.WebURL, url.PathEscape(p.from), dots, ev.After, ev.ProjectID)
+	p.link = telegramLink(href, "full diff")
+	return p
 }
 
 func (stats *diffStats) add(file DiffEntry) {
-	stats.files++
+	stats.Files++
 	stats.partial = stats.partial || file.Collapsed || file.TooLarge
 	inHunk := false
 	for line := range bytes.Lines(file.Diff) {
@@ -215,9 +263,9 @@ func (stats *diffStats) add(file DiffEntry) {
 		}
 		switch line[0] {
 		case '+':
-			stats.additions++
+			stats.Additions++
 		case '-':
-			stats.deletions++
+			stats.Deletions++
 		}
 	}
 }

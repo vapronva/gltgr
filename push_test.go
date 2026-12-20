@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"html"
 	"io"
 	"net/http"
 	"path"
@@ -31,7 +32,6 @@ func testRelay(api relayAPI) *Server {
 		DiffMaxLinesAI: 1200, DiffMaxBytesPerFile: 8000,
 	}, zerolog.Nop())
 	s.client.Transport = api
-	s.aiClient.Transport = api
 	return s
 }
 
@@ -61,7 +61,7 @@ func TestParallelEnrichment(t *testing.T) {
 			default:
 				t.Errorf("unexpected request %s", r.URL.Path)
 			}
-			return "{}"
+			return `{"ok":true}`
 		})
 		start := time.Now()
 		if err := s.processPush(t.Context(), &PushEvent{Before: "abc", After: "def"}); err != nil {
@@ -94,7 +94,7 @@ func TestDiscardIncompleteDiff(t *testing.T) {
 			default:
 				t.Errorf("unexpected request %s", r.URL.Path)
 			}
-			return "{}"
+			return `{"ok":true}`
 		})
 		start := time.Now()
 		if err := s.processPush(t.Context(), &PushEvent{Before: "a", After: "b"}); err != nil {
@@ -126,12 +126,27 @@ func TestPagedDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := diffStats{files: commitDiffPerPage + 2, additions: 3, deletions: 1, partial: true}
-	if diffs.stats != want || len(diffs.paths) != want.files || diffs.paths[commitDiffPerPage] != "old → end" {
+	want := diffStats{Files: commitDiffPerPage + 2, Additions: 3, Deletions: 1, partial: true}
+	if diffs.stats != want || len(diffs.paths) != want.Files || diffs.paths[commitDiffPerPage] != "old → end" {
 		t.Fatalf("got %+v and paths %q", diffs.stats, diffs.paths)
 	}
 	if preview := strings.Join(diffs.preview, ""); !diffs.truncated || preview != "--- a\n@@ h\n+\n… [file truncated]\n--- b\n\n\n… [additional files truncated]\n" {
 		t.Fatalf("unexpected preview %q", preview)
+	}
+}
+
+func TestLongNotification(t *testing.T) {
+	title := strings.Repeat("🐴&", 3000)
+	ev := &PushEvent{Before: "a", After: "b", Commits: []Commit{{ID: "b", Message: title}}}
+	parts := preparePush(ev).messages(diffStats{Files: 1}, "summary")
+	for _, part := range parts {
+		if visibleLength(part) > tgMaxMessageChars {
+			t.Fatal("oversized message")
+		}
+	}
+	text := strings.Join(parts, "")
+	if len(parts) != 2 || !strings.Contains(text, html.EscapeString(title)) || !strings.HasSuffix(text, "<i>summary</i>") {
+		t.Fatal("lost title or summary")
 	}
 }
 
@@ -157,10 +172,10 @@ func BenchmarkPush(b *testing.B) {
 			case "completions":
 				return `{"choices":[{"message":{"content":"update config"}}]}`
 			case "sendMessage":
-				return "{}"
+				return `{"ok":true}`
 			default:
 				b.Errorf("unexpected request %s", r.URL)
-				return "{}"
+				return `{"ok":true}`
 			}
 		})
 		ev := &PushEvent{Before: "abc", After: "def", Ref: "refs/heads/main", TotalCommitsCount: 1, Commits: []Commit{{ID: "def", Message: "update config"}}}
