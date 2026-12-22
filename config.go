@@ -57,7 +57,7 @@ func loadConfig(args []string) (Config, error) {
 	flags.BoolVar(&cfg.OpenRouterEnabled, "ai-enabled", true, "Enable LLM diff summarisation")
 	flags.StringVar(&cfg.OpenRouterBaseURL, "openrouter-base-url", "https://openrouter.ai/api/v1", "OpenRouter base URL")
 	flags.StringVar(&cfg.OpenRouterAPIKey, "openrouter-api-key", "", "OpenRouter API key")
-	flags.StringVar(&cfg.OpenRouterModel, "openrouter-model", "anthropic/claude-sonnet-5", "OpenRouter model ID")
+	flags.StringVar(&cfg.OpenRouterModel, "openrouter-model", "anthropic/claude-sonnet-5.6", "OpenRouter model ID")
 	flags.StringVar(&cfg.OpenRouterProxyKey, "openrouter-proxy-key", "", "Value for the x-cmld-aig-proxy-key header")
 	flags.DurationVar(&cfg.OpenRouterTimeout, "openrouter-timeout", 25*time.Second, "OpenRouter call timeout")
 	flags.StringVar(&cfg.AIPersona, "ai-persona", aiPersonaSummary, "LLM persona: summary or ded-andrey")
